@@ -1,0 +1,54 @@
+--- a/src/arm/linux/chipset.c
++++ b/src/arm/linux/chipset.c
+@@ -4,6 +4,45 @@
+ #include <string.h>
+ 
+ #include <arm/linux/api.h>
++
++#if defined(BS_TFC_TDF_CPUINFO_TRIM_CHIPSET)
++struct cpuinfo_arm_chipset cpuinfo_arm_android_decode_chipset(
++	const struct cpuinfo_android_properties properties[restrict static 1],
++	uint32_t cores,
++	uint32_t max_cpu_freq_max) {
++	(void)properties;
++	(void)cores;
++	(void)max_cpu_freq_max;
++	struct cpuinfo_arm_chipset chipset = {
++		.vendor = cpuinfo_arm_chipset_vendor_unknown,
++		.series = cpuinfo_arm_chipset_series_unknown,
++	};
++	return chipset;
++}
++
++struct cpuinfo_arm_chipset cpuinfo_arm_linux_decode_chipset(
++	const char hardware[restrict static CPUINFO_HARDWARE_VALUE_MAX],
++	const char revision[restrict static CPUINFO_REVISION_VALUE_MAX],
++	uint32_t cores,
++	uint32_t max_cpu_freq_max) {
++	(void)hardware;
++	(void)revision;
++	(void)cores;
++	(void)max_cpu_freq_max;
++	struct cpuinfo_arm_chipset chipset = {
++		.vendor = cpuinfo_arm_chipset_vendor_unknown,
++		.series = cpuinfo_arm_chipset_series_unknown,
++	};
++	return chipset;
++}
++
++void cpuinfo_arm_chipset_to_string(
++	const struct cpuinfo_arm_chipset chipset[restrict static 1],
++	char name[restrict static CPUINFO_ARM_CHIPSET_NAME_MAX]) {
++	(void)chipset;
++	name[0] = '\0';
++}
++#else
+ #ifdef __ANDROID__
+ #include <arm/android/api.h>
+ #endif
+@@ -4401,3 +4440,5 @@
+ }
+ 
+ #endif
++
++#endif  // BS_TFC_TDF_CPUINFO_TRIM_CHIPSET

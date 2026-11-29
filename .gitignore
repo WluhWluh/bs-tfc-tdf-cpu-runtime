@@ -1,0 +1,9 @@
+# Build & IDE outputs
+build/
+build-*/
+dist/
+.cxx/
+*.o
+*.a
+*.so
+.DS_Store

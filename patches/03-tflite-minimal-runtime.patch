@@ -1,0 +1,1434 @@
+--- a/tflite/util.cc
++++ b/tflite/util.cc
+@@ -26,7 +26,6 @@
+ #include <string>
+ #include <vector>
+ 
+-#include "absl/types/span.h"
+ #include "tflite/array.h"
+ #include "tflite/builtin_ops.h"
+ #include "tflite/core/c/builtin_op_data.h"
+@@ -215,7 +214,7 @@
+   return kTfLiteOk;
+ }
+ 
+-TfLiteStatus CheckedNumElements(absl::Span<const int> dims, size_t& count) {
++TfLiteStatus CheckedNumElements(internal::IntSpan dims, size_t& count) {
+   size_t checked_count = 1;
+   for (const int dim : dims) {
+     if (dim < 0) return kTfLiteError;
+@@ -228,7 +227,7 @@
+   return kTfLiteOk;
+ }
+ 
+-TfLiteStatus CheckedNumElements(absl::Span<const int> dims, int& count) {
++TfLiteStatus CheckedNumElements(internal::IntSpan dims, int& count) {
+   size_t checked_count = 0;
+   if (CheckedNumElements(dims, checked_count) != kTfLiteOk) {
+     return kTfLiteError;
+@@ -247,7 +246,7 @@
+   // 'count' as 1.
+   size_t count = 0;
+   TF_LITE_ENSURE_MSG(context_,
+-                     CheckedNumElements(absl::Span<const int>(dims, dims_size),
++                     CheckedNumElements(internal::IntSpan(dims, dims_size),
+                                         count) == kTfLiteOk,
+                      "BytesRequired number of elements overflowed.\n");
+   size_t type_size = 0;
+--- a/tflite/util.h
++++ b/tflite/util.h
+@@ -32,7 +32,6 @@
+ #include <type_traits>
+ #include <vector>
+ 
+-#include "absl/types/span.h"
+ #include "tflite/array.h"
+ #include "tflite/core/c/common.h"
+ #include "tflite/schema/schema_generated.h"
+@@ -108,26 +107,43 @@
+ // checking for negative sizes and size_t overflow.
+ // The computed size is stored in `count` if no error is encountered.
+ // Returns kTfLiteError if there is a negative dimension or size_t overflow.
+-TfLiteStatus CheckedNumElements(absl::Span<const int> dims, size_t& count);
++namespace internal {
++struct IntSpan {
++  const int* data_ = nullptr;
++  size_t size_ = 0;
++  constexpr IntSpan() = default;
++  constexpr IntSpan(const int* data, size_t size) : data_(data), size_(size) {}
++  template <typename Container,
++            typename = std::enable_if_t<std::is_convertible_v<
++                decltype(std::declval<const Container&>().data()), const int*>>>
++  IntSpan(const Container& c) : data_(c.data()), size_(c.size()) {}
++  const int* data() const { return data_; }
++  size_t size() const { return size_; }
++  const int* begin() const { return data_; }
++  const int* end() const { return data_ + size_; }
++};
++}  // namespace internal
++
++TfLiteStatus CheckedNumElements(internal::IntSpan dims, size_t& count);
+ 
+ // Computes the number of elements described by the provided dimensions while
+ // checking for negative sizes, size_t overflow, and narrowing to int.
+ // The computed size is stored in `count` if no error is encountered.
+ // Returns kTfLiteError if there is a negative dimension or size_t overflow.
+-TfLiteStatus CheckedNumElements(absl::Span<const int> dims, int& count);
++TfLiteStatus CheckedNumElements(internal::IntSpan dims, int& count);
+ 
+ inline TfLiteStatus CheckedNumElements(const TfLiteIntArray* dims,
+                                        size_t& count) {
+   if (dims == nullptr || dims->size < 0) return kTfLiteError;
+   return CheckedNumElements(
+-      absl::Span<const int>(dims->data, static_cast<size_t>(dims->size)),
++      internal::IntSpan(dims->data, static_cast<size_t>(dims->size)),
+       count);
+ }
+ 
+ inline TfLiteStatus CheckedNumElements(const TfLiteIntArray* dims, int& count) {
+   if (dims == nullptr || dims->size < 0) return kTfLiteError;
+   return CheckedNumElements(
+-      absl::Span<const int>(dims->data, static_cast<size_t>(dims->size)),
++      internal::IntSpan(dims->data, static_cast<size_t>(dims->size)),
+       count);
+ }
+ 
+--- a/tflite/converter/core/model_builder_base.cc
++++ b/tflite/converter/core/model_builder_base.cc
+@@ -19,7 +19,6 @@
+ #include <memory>
+ #include <string>
+ 
+-#include "absl/strings/str_cat.h"  // from @com_google_absl
+ #include "tflite/converter/allocation.h"
+ #include "tflite/converter/core/api/error_reporter.h"
+ 
+@@ -51,8 +50,8 @@
+     allocation = std::make_unique<MMAPAllocation>(fd, error_reporter,
+                                                   allow_modifications);
+   } else {
+-    allocation = std::make_unique<FileCopyAllocation>(
+-        absl::StrCat("/proc/self/fd/", fd).c_str(), error_reporter);
++    const std::string fd_path = "/proc/self/fd/" + std::to_string(fd);
++    allocation = std::make_unique<FileCopyAllocation>(fd_path.c_str(), error_reporter);
+   }
+   return allocation;
+ }
+--- a/tflite/core/interpreter.cc
++++ b/tflite/core/interpreter.cc
+@@ -26,7 +26,62 @@
+ #include <utility>
+ #include <vector>
+ 
+-#include "ruy/denormal.h"  // from @ruy
++#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
++#include <xmmintrin.h>
++#endif
++
++namespace {
++class BsTfcTdfScopedSuppressDenormals {
++ public:
++  BsTfcTdfScopedSuppressDenormals() {
++#if defined(__aarch64__)
++    uint64_t fpcr;
++    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
++    saved_ = fpcr;
++    uint64_t next = fpcr | (1ULL << 24);  // FZ
++    if (next != fpcr) {
++      asm volatile("msr fpcr, %0" : : "r"(next));
++      changed_ = true;
++    }
++#elif defined(__arm__) && defined(__VFP_FP__) && !defined(__SOFTFP__)
++    uint32_t fpscr;
++    asm volatile("vmrs %0, fpscr" : "=r"(fpscr));
++    saved_ = fpscr;
++    uint32_t next = fpscr | (1U << 24);  // FZ
++    if (next != fpscr) {
++      asm volatile("vmsr fpscr, %0" : : "r"(next));
++      changed_ = true;
++    }
++#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
++    saved_ = _mm_getcsr();
++    unsigned int next = saved_ | 0x8040U;  // FTZ | DAZ
++    if (next != saved_) {
++      _mm_setcsr(next);
++      changed_ = true;
++    }
++#endif
++  }
++  ~BsTfcTdfScopedSuppressDenormals() {
++    if (!changed_) return;
++#if defined(__aarch64__)
++    asm volatile("msr fpcr, %0" : : "r"(saved_));
++#elif defined(__arm__) && defined(__VFP_FP__) && !defined(__SOFTFP__)
++    asm volatile("vmsr fpscr, %0" : : "r"(saved_));
++#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
++    _mm_setcsr(saved_);
++#endif
++  }
++ private:
++#if defined(__aarch64__)
++  uint64_t saved_ = 0;
++#elif defined(__arm__)
++  uint32_t saved_ = 0;
++#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
++  unsigned int saved_ = 0;
++#endif
++  bool changed_ = false;
++};
++}  // namespace
+ #include "tflite/converter/allocation.h"
+ #include "tflite/converter/experimental/remat/metadata_util.h"
+ #include "tflite/core/api/error_reporter.h"
+@@ -244,7 +299,7 @@
+   // Denormal floating point numbers could cause significant slowdown on
+   // platforms like x86, therefore, we suppress denormals here to prevent this
+   // from happening.
+-  ruy::ScopedSuppressDenormals suppress_denormals;
++  BsTfcTdfScopedSuppressDenormals suppress_denormals;
+ 
+   TF_LITE_ENSURE_STATUS_WITH_SCOPED_INSTRUMENTATION(
+       scoped_runtime_event, primary_subgraph().Invoke());
+@@ -466,6 +521,10 @@
+ 
+ TfLiteStatus Interpreter::SetMetadata(
+     const std::map<std::string, std::string>& metadata) {
++#if defined(BS_TFC_TDF_TFLITE_MINIMAL_TRIM)
++  (void)metadata;
++  return kTfLiteOk;
++#else
+   metadata_ = metadata;
+   const auto maybe_model_control_dependencies =
+       metadata_.find(kModelControlDependenciesMetadataKey);
+@@ -485,6 +544,7 @@
+                         : &model_control_dependencies_[subgraph_index]));
+   }
+   return kTfLiteOk;
++#endif
+ }
+ 
+ TfLiteStatus Interpreter::SetTelemetrySettings(
+@@ -504,6 +564,10 @@
+ }
+ 
+ void Interpreter::SetProfilerImpl(std::unique_ptr<Profiler> profiler) {
++#if defined(BS_TFC_TDF_TFLITE_MINIMAL_TRIM)
++  (void)profiler;
++  return;
++#else
+   if (profiler == nullptr) {
+     root_profiler_ = nullptr;
+     return;
+@@ -516,6 +580,7 @@
+   }
+   root_profiler_->AddProfiler(std::move(profiler));
+   SetSubgraphProfiler();
++#endif
+ }
+ 
+ void Interpreter::SetSubgraphProfiler() {
+@@ -550,12 +615,17 @@
+ TfLiteStatus Interpreter::Cancel() { return primary_subgraph().Cancel(); }
+ 
+ void Interpreter::AddProfiler(std::unique_ptr<Profiler> profiler) {
++#if defined(BS_TFC_TDF_TFLITE_MINIMAL_TRIM)
++  (void)profiler;
++  return;
++#else
+   if (profiler == nullptr) return;
+   if (root_profiler_ == nullptr) {
+     root_profiler_ = std::make_unique<profiling::RootProfiler>();
+   }
+   root_profiler_->AddProfiler(std::move(profiler));
+   SetSubgraphProfiler();
++#endif
+ }
+ 
+ impl::SignatureRunner* Interpreter::GetSignatureRunner(
+--- a/tflite/core/interpreter_builder.cc
++++ b/tflite/core/interpreter_builder.cc
+@@ -937,8 +937,10 @@
+   // Set Interpreter options
+   tmp_interpreter->ApplyOptionsImpl(&options_);
+ 
++#if !defined(BS_TFC_TDF_TFLITE_MINIMAL_TRIM)
+   tmp_interpreter->SetProfilerImpl(
+       tflite::profiling::MaybeCreatePlatformProfiler());
++#endif
+ 
+   bool telemetry_registered = telemetry_profiler_ != nullptr;
+   std::unique_ptr<TfLiteTelemetryInterpreterSettings> telemetry_settings;
+@@ -1016,9 +1018,11 @@
+     }
+   }
+ 
++#if !defined(BS_TFC_TDF_TFLITE_MINIMAL_TRIM)
+   if (tmp_interpreter->SetMetadata(metadata_) != kTfLiteOk) {
+     return kTfLiteError;
+   }
++#endif
+ 
+   if (ShouldCreateLazyDelegateProviders(num_fp32_tensors_)) {
+     tmp_interpreter->lazy_delegate_providers_ =
+@@ -1026,7 +1030,9 @@
+   }
+ 
+   if (telemetry_registered) {
++#if !defined(BS_TFC_TDF_TFLITE_MINIMAL_TRIM)
+     ParseConversionMetadata(telemetry_settings.get());
++#endif
+     tmp_interpreter->SetTelemetrySettings(std::move(telemetry_settings));
+     // Reports model and interpreter settings if telemetry is applied.
+     tmp_interpreter->ReportTelemetrySettings(kTelemetryBuilderEventName);
+--- a/tflite/core/interpreter_experimental.cc
++++ b/tflite/core/interpreter_experimental.cc
+@@ -129,12 +129,17 @@
+ }
+ 
+ void Interpreter::SetProfiler(Profiler* profiler) {
++#if defined(BS_TFC_TDF_TFLITE_MINIMAL_TRIM)
++  (void)profiler;
++  return;
++#else
+   if (profiler == nullptr) {
+     root_profiler_ = nullptr;
+     return;
+   }
+   if (root_profiler_ != nullptr) root_profiler_->RemoveChildProfilers();
+   AddProfiler(profiler);
++#endif
+ }
+ 
+ void Interpreter::SetProfiler(std::unique_ptr<Profiler> profiler) {
+@@ -142,12 +147,17 @@
+ }
+ 
+ void Interpreter::AddProfiler(Profiler* profiler) {
++#if defined(BS_TFC_TDF_TFLITE_MINIMAL_TRIM)
++  (void)profiler;
++  return;
++#else
+   if (profiler == nullptr) return;
+   if (root_profiler_ == nullptr) {
+     root_profiler_ = std::make_unique<profiling::RootProfiler>();
+   }
+   root_profiler_->AddProfiler(profiler);
+   SetSubgraphProfiler();
++#endif
+ }
+ 
+ Profiler* Interpreter::GetProfiler() {
+--- a/tflite/core/api/flatbuffer_conversions.cc
++++ b/tflite/core/api/flatbuffer_conversions.cc
+@@ -189,6 +189,27 @@
+   SafeBuiltinDataAllocator safe_allocator(allocator);
+   *builtin_data = nullptr;
+   switch (op_type) {
++#if defined(BS_TFC_TDF_TFLITE_MINIMAL_TRIM)
++    case BuiltinOperator_ADD:
++      return ParseAdd(op, error_reporter, allocator, builtin_data);
++    case BuiltinOperator_CONCATENATION:
++      return ParseConcatenation(op, error_reporter, allocator, builtin_data);
++    case BuiltinOperator_CONV_2D:
++      return ParseConv2D(op, error_reporter, allocator, builtin_data);
++    case BuiltinOperator_DEQUANTIZE:
++      return ParseDequantize(op, error_reporter, allocator, builtin_data);
++    case BuiltinOperator_MUL:
++      return ParseMul(op, error_reporter, allocator, builtin_data);
++    case BuiltinOperator_PAD:
++      return ParsePad(op, error_reporter, allocator, builtin_data);
++    case BuiltinOperator_RESHAPE:
++      return ParseReshape(op, error_reporter, allocator, builtin_data);
++    case BuiltinOperator_SLICE:
++    case BuiltinOperator_TRANSPOSE:
++      return kTfLiteOk;
++    default:
++      return kTfLiteError;
++#else
+     case BuiltinOperator_ABS: {
+       return ParseAbs(op, error_reporter, allocator, builtin_data);
+     }
+@@ -1029,6 +1050,7 @@
+       return kTfLiteOk;
+     case BuiltinOperator_PLACEHOLDER_FOR_GREATER_OP_CODES:
+       return kTfLiteError;
++#endif
+   }
+   return kTfLiteError;
+ }  // NOLINT[readability/fn_size]
+--- a/tflite/core/tools/verifier.cc
++++ b/tflite/core/tools/verifier.cc
+@@ -22,10 +22,9 @@
+ #include <complex>
+ #include <cstdint>
+ #include <cstring>
++#include <optional>
++#include <unordered_set>
+ #include <vector>
+-
+-#include "absl/container/flat_hash_set.h"
+-#include "absl/types/optional.h"
+ #include "flatbuffers/string.h"  // from @flatbuffers
+ #include "tflite/converter/schema/schema_utils.h"
+ #include "tflite/c/common.h"
+@@ -232,7 +231,7 @@
+ // tensor.
+ // Traverse the tree level by level, count total number of elements, and
+ // validate the sparsity parameters along the way.
+-absl::optional<uint64_t> VerifyAndCountElements(
++std::optional<uint64_t> VerifyAndCountElements(
+     const SparsityParameters& sparsity, const std::vector<int>& dim_sizes) {
+   const int total_level = sparsity.traversal_order()->size();
+   uint64_t num_elements = 1;
+@@ -288,7 +287,7 @@
+   return num_elements;
+ }
+ 
+-absl::optional<uint64_t> VerifyAndCountSparseElements(const Tensor& tensor) {
++std::optional<uint64_t> VerifyAndCountSparseElements(const Tensor& tensor) {
+   const auto* sparsity = tensor.sparsity();
+   if (sparsity->traversal_order() == nullptr ||
+       sparsity->dim_metadata() == nullptr) {
+@@ -540,7 +539,7 @@
+ // Performs basic consistency checks on a sub-graph.
+ bool VerifySubGraphConsistency(const Model& model, const SubGraph& subgraph,
+                                ErrorReporter* error_reporter) {
+-  absl::flat_hash_set<int> subgraph_input_tensors, constant_tensors,
++  std::unordered_set<int> subgraph_input_tensors, constant_tensors,
+       variable_tensors, output_tensors;
+   if (subgraph.tensors()) {
+     for (int i = 0, end = subgraph.tensors()->size(); i < end; ++i) {
+@@ -735,8 +734,8 @@
+   // Track which ops are used in only the validation subgraphs. Validation
+   // subgraphs are allowed to contain custom ops that are not in the resolver,
+   // as they will be run with a custom resolver.
+-  absl::flat_hash_set<int> regular_code_indices;
+-  absl::flat_hash_set<int> validation_code_indices;
++  std::unordered_set<int> regular_code_indices;
++  std::unordered_set<int> validation_code_indices;
+   for (const auto* subgraph : *model.subgraphs()) {
+     if (!subgraph->operators()) {
+       continue;
+@@ -768,8 +767,8 @@
+         return false;
+       } else if (!resolver.FindOp(opcode->custom_code()->c_str(),
+                                   opcode->version())) {
+-        if (regular_code_indices.contains(i) ||
+-            !validation_code_indices.contains(i)) {
++        if (regular_code_indices.count(i) != 0 ||
++            validation_code_indices.count(i) == 0) {
+           ReportError(error_reporter, "Unsupported custom op: %s, version: %d",
+                       opcode->custom_code()->c_str(), opcode->version());
+           return false;
+--- a/tflite/delegates/xnnpack/quantization_util.cc
++++ b/tflite/delegates/xnnpack/quantization_util.cc
+@@ -1,18 +1,5 @@
+ /* Copyright 2021 The TensorFlow Authors. All Rights Reserved.
+-
+-Licensed under the Apache License, Version 2.0 (the "License");
+-you may not use this file except in compliance with the License.
+-You may obtain a copy of the License at
+-
+-    http://www.apache.org/licenses/LICENSE-2.0
+-
+-Unless required by applicable law or agreed to in writing, software
+-distributed under the License is distributed on an "AS IS" BASIS,
+-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-See the License for the specific language governing permissions and
+-limitations under the License.
+-==============================================================================*/
+-
++ * Minimalized for offline bs-tfc-tdf build: no optimized_ops/Eigen/fixedpoint. */
+ #include "tflite/delegates/xnnpack/quantization_util.h"
+ 
+ #include <algorithm>
+@@ -20,28 +7,24 @@
+ #include <cstdint>
+ 
+ #include "fp16.h"  // from @FP16
+-#include "tflite/kernels/internal/optimized/optimized_ops.h"
+-#include "tflite/kernels/internal/reference/dequantize.h"
+-#include "tflite/kernels/internal/runtime_shape.h"
+-#include "tflite/kernels/internal/types.h"
+ 
+ namespace tflite {
+ namespace xnnpack {
+ 
+-void DequantizeFloat16(const uint16_t *packed_fp16_data,
+-                       float *unpacked_fp32_data, size_t tensor_elements) {
++void DequantizeFloat16(const uint16_t* packed_fp16_data,
++                       float* unpacked_fp32_data, size_t tensor_elements) {
+   std::transform(packed_fp16_data, packed_fp16_data + tensor_elements,
+                  unpacked_fp32_data, fp16_ieee_to_fp32_value);
+ }
+ 
+-void DequantizeInt8(const int8_t *packed_s8_data, float *unpacked_fp32_data,
+-                    const RuntimeShape &tensor_shape, int32_t zero_point,
++void DequantizeInt8(const int8_t* packed_s8_data, float* unpacked_fp32_data,
++                    const RuntimeShape& tensor_shape, int32_t zero_point,
+                     double scale) {
+-  DequantizationParams op_params;
+-  op_params.zero_point = zero_point;
+-  op_params.scale = scale;
+-  optimized_ops::Dequantize(op_params, tensor_shape, packed_s8_data,
+-                            tensor_shape, unpacked_fp32_data);
++  const int flat_size = tensor_shape.FlatSize();
++  for (int i = 0; i < flat_size; ++i) {
++    unpacked_fp32_data[i] =
++        static_cast<float>(scale * (static_cast<int32_t>(packed_s8_data[i]) - zero_point));
++  }
+ }
+ 
+ void PerChannelDequantizeInt8(const int8_t* packed_s8_data,
+@@ -49,12 +32,21 @@
+                               const RuntimeShape& tensor_shape,
+                               const int32_t* zero_points, const float* scales,
+                               int32_t quantized_dimension) {
+-  PerChannelDequantizationParams op_params;
+-  op_params.zero_point = zero_points;
+-  op_params.scale = scales;
+-  op_params.quantized_dimension = quantized_dimension;
+-  reference_ops::PerChannelDequantize(op_params, tensor_shape, packed_s8_data,
+-                                      tensor_shape, unpacked_fp32_data);
++  const int num_dims = tensor_shape.DimensionsCount();
++  const int flat_size = tensor_shape.FlatSize();
++  if (num_dims <= 0 || quantized_dimension < 0 || quantized_dimension >= num_dims) {
++    return;
++  }
++  int stride = 1;
++  for (int d = quantized_dimension + 1; d < num_dims; ++d) {
++    stride *= tensor_shape.Dims(d);
++  }
++  const int q_dim_size = tensor_shape.Dims(quantized_dimension);
++  for (int i = 0; i < flat_size; ++i) {
++    const int channel = (i / stride) % q_dim_size;
++    unpacked_fp32_data[i] =
++        scales[channel] * static_cast<float>(static_cast<int32_t>(packed_s8_data[i]) - zero_points[channel]);
++  }
+ }
+ 
+ }  // namespace xnnpack
+--- a/tflite/delegates/xnnpack/xnnpack_delegate.cc
++++ b/tflite/delegates/xnnpack/xnnpack_delegate.cc
+@@ -27,7 +27,11 @@
+ #include <functional>
+ #include <limits>
+ #include <memory>
++#if defined(BS_TFC_TDF_TFLITE_MINIMAL_TRIM)
++#include <pthread.h>
++#else
+ #include <mutex>  // NOLINT: We don't have `absl::Mutex`.
++#endif
+ #include <numeric>
+ #include <string>
+ #include <unordered_map>
+@@ -36,7 +40,6 @@
+ #include <vector>
+ 
+ #include "xnnpack.h"  // from @XNNPACK
+-#include "Eigen/Core"  // from @eigen_archive
+ #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
+ #include "pthreadpool.h"  // from @pthreadpool
+ #include "tflite/converter/kernels/internal/compatibility_macros.h"
+@@ -49,15 +52,11 @@
+ #include "tflite/core/c/builtin_op_data.h"
+ #include "tflite/core/c/common.h"
+ #include "tflite/core/subgraph.h"
+-#include "tflite/delegates/xnnpack/file_util.h"
+ #include "tflite/delegates/xnnpack/flexbuffers_util.h"
+-#include "tflite/delegates/xnnpack/moe_delegate_kernel.h"
+ #include "tflite/delegates/xnnpack/quantization_util.h"
+-#include "tflite/delegates/xnnpack/weight_cache.h"
+ #include "tflite/experimental/resource/resource_variable.h"
+ #include "tflite/kernels/cpu_backend_context.h"
+ #include "tflite/kernels/internal/tensor_ctypes.h"
+-#include "tflite/kernels/internal/utils/sparsity_format_converter.h"
+ #include "tflite/kernels/kernel_util.h"
+ #include "tflite/kernels/padding.h"
+ #include "tflite/logger.h"
+@@ -554,6 +553,7 @@
+ 
+   xnn_status status = xnn_status_success;
+   switch (datatype) {
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+     case xnn_datatype_qint2:
+     case xnn_datatype_qint4:
+     case xnn_datatype_qint8:
+@@ -614,6 +614,7 @@
+           xnn_datatype_fp16, xnnpack_id);
+       break;
+     }
++#endif
+     case xnn_datatype_fp32: {
+       if (promote_to_fp16 && data != nullptr) {
+         flags |= XNN_VALUE_FLAG_PACK_TO_FP16;
+@@ -684,60 +685,7 @@
+     delegate_.flags = GetXNNPackDelegateFlags();
+     workspace_.reset(workspace);
+ 
+-    // If no weight cache is provided, add one when requested.
+-    if (!options_.weights_cache) {
+-      // Use a manually provided weight cache provider.
+-      if (options_.weight_cache_provider) {
+-        weight_cache_provider_ = maybe_unique_ptr<MMapWeightCacheProvider>(
+-            reinterpret_cast<MMapWeightCacheProvider*>(
+-                options_.weight_cache_provider),
+-            kNotOwned);
+-      }
+-      // Try to setup the cache provider if necessary.
+-      if (!weight_cache_provider_->IsActive() &&
+-          (options_.weight_cache_file_path ||
+-           options_.weight_cache_file_descriptor > 0)) {
+-        // See TfLiteXNNPackDelegateOptions::weight_cache_file_descriptor
+-        // comment for > 0 check.
+-        FileDescriptor fd;
+-        if (options_.weight_cache_file_descriptor > 0) {
+-          fd.Reset(options_.weight_cache_file_descriptor);
+-        }
+-        if (!weight_cache_provider_->LoadOrStartBuild(
+-                options_.weight_cache_file_path, std::move(fd))) {
+-          TFLITE_LOG_PROD(tflite::TFLITE_LOG_ERROR,
+-                          "XNNPack weight cache could neither be loaded from "
+-                          "or saved to '%s'. Check that this location is "
+-                          "readable and writable.",
+-                          options_.weight_cache_file_path);
+-        }
+-      } else if (!weight_cache_provider_->IsActive() &&
+-                 !weight_cache_provider_.owning()) {
+-        TFLITE_LOG_PROD(
+-            tflite::TFLITE_LOG_ERROR,
+-            "XNNPack weight cache was manually overridden but not loaded and "
+-            "no file path or file descriptor was provided.");
+-      }
+-      // Configure the delegate to use the cache provider.
+-      if (weight_cache_provider_->IsActive()) {
+-        if (options_.weight_cache_lock_memory) {
+-          if (!weight_cache_provider_->LockMemory()) {
+-            TFLITE_LOG_PROD(
+-                tflite::TFLITE_LOG_ERROR,
+-                "XNNPack weight cache could not be locked in memory.");
+-          }
+-        }
+-
+-        options_.weights_cache =
+-            reinterpret_cast<TfLiteXNNPackDelegateWeightsCache*>(
+-                &weight_cache_provider_->GetCacheProvider());
+-        options_.weight_cache_file_path =
+-            weight_cache_provider_->GetFilePath().data();
+-      } else {
+-        TFLITE_LOG(tflite::TFLITE_LOG_VERBOSE,
+-                   "XNNPack weight cache not enabled.");
+-      }
+-    }
++    // Weight cache disabled in minimal bs-tfc-tdf build.
+   }
+ 
+   TfLiteIntArray* PrepareOpsToDelegate(TfLiteContext* context,
+@@ -935,12 +883,26 @@
+       nullptr, &xnn_release_workspace};
+ 
+   TfLiteXNNPackDelegateOptions options_{};
++#if defined(BS_TFC_TDF_TFLITE_MINIMAL_TRIM)
++  struct BsTfcTdfPthreadMutex {
++    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
++    ~BsTfcTdfPthreadMutex() { pthread_mutex_destroy(&mu); }
++  };
++  struct BsTfcTdfPthreadLockGuard {
++    pthread_mutex_t* mu;
++    explicit BsTfcTdfPthreadLockGuard(BsTfcTdfPthreadMutex& m) : mu(&m.mu) {
++      pthread_mutex_lock(mu);
++    }
++    ~BsTfcTdfPthreadLockGuard() { pthread_mutex_unlock(mu); }
++    BsTfcTdfPthreadLockGuard(const BsTfcTdfPthreadLockGuard&) = delete;
++    BsTfcTdfPthreadLockGuard& operator=(const BsTfcTdfPthreadLockGuard&) = delete;
++  };
++  BsTfcTdfPthreadMutex workspace_mutex_;
++#else
+   std::mutex workspace_mutex_;
+-
+-  // If no weight cache is provided and a cache is set in the delegate options,
+-  // this will be used as a weight cache.
+-  maybe_unique_ptr<MMapWeightCacheProvider> weight_cache_provider_{
+-      new MMapWeightCacheProvider(), kOwned};
++#endif
++
++  // weight_cache_provider_ removed in minimal bs-tfc-tdf build.
+ 
+   // A map of `f16`->`f32` dequantization tensor indices that will be skipped in
+   // the XNNPACK subgraph.
+@@ -1017,29 +979,9 @@
+           reinterpret_cast<tflite::Subgraph*>(context->impl_);
+       subgraph_index = this_subgraph->GetSubgraphIndex();
+     }
+-    // Map tensors identifiers before packing anything.
+-    if (delegate.weight_cache_provider_->IsActive()) {
+-      const auto* subgraph =
+-          reinterpret_cast<tflite::Subgraph*>(context->impl_);
+-      auto tensor_buffer_identifiers = subgraph->GetTensorBufferIdentifiers();
+-      for (const auto& [tensor_index, external_buffer_id] :
+-           subgraph->GetExternalTensorBufferIdentifiers()) {
+-        tensor_buffer_identifiers.insert_or_assign(tensor_index,
+-                                                   external_buffer_id);
+-      }
+-      if (!delegate.weight_cache_provider_->MapTensorIdentifiers(
+-              context->tensors, context->tensors_size,
+-              tensor_buffer_identifiers)) {
+-        return nullptr;
+-      }
+-    }
+-
+-    std::unique_ptr<MoeExpertsDelegateKernel> moe_kernel =
+-        MoeExpertsDelegateKernel::Create(context, params,
+-                                         delegate.threadpool());
+-    if (moe_kernel != nullptr) {
+-      return new Subgraph(delegate, std::move(moe_kernel));
+-    }
++
++
++
+ 
+     // Convert subgraph inputs and outputs to hash sets for faster lookup.
+     const std::unordered_set<int> inputs(
+@@ -1308,6 +1250,7 @@
+       const bool is_external = is_external_input || is_external_output ||
+                                tensor->type == kTfLiteResource;
+ 
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY) || defined(BS_TFC_TDF_ENABLE_ARM64_FP16)
+       if (force_fp16) {
+         // Handling for force_fp16 + Float32 tensors.
+         if (is_external_input || is_external_output ||
+@@ -1416,6 +1359,9 @@
+           }
+         }
+       } else {
++#else
++      {
++#endif
+         // Normal Path
+         if (DefineXNNPACKValue(
+                 context, subgraph.get(), *tensor, t, data,
+@@ -1484,25 +1430,9 @@
+     }
+     flags |= delegate.runtime_flags();
+ 
+-    if (delegate.weight_cache_provider_->IsActive() &&
+-        delegate.weight_cache_provider_->CanStartBuildStep()) {
+-      if (!delegate.weight_cache_provider_->StartBuildStep()) {
+-        TF_LITE_KERNEL_LOG(
+-            context, "XNNPack delegate failed to start cache build step.");
+-        return nullptr;
+-      }
+-    }
+     status = xnn_create_runtime_v4(subgraph.get(), delegate.weights_cache(),
+                                    delegate.workspace(), delegate.threadpool(),
+                                    flags, &runtime_ptr);
+-    if (delegate.weight_cache_provider_->IsActive() &&
+-        delegate.weight_cache_provider_->CanStartBuildStep()) {
+-      if (!delegate.weight_cache_provider_->StopBuildStep()) {
+-        TF_LITE_KERNEL_LOG(context,
+-                           "XNNPack delegate failed to stop cache build step.");
+-        return nullptr;
+-      }
+-    }
+     if (status != xnn_status_success) {
+       TF_LITE_KERNEL_LOG(context, "failed to create XNNPACK runtime");
+       return nullptr;
+@@ -1515,11 +1445,11 @@
+ 
+   TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node,
+                        bool enable_subgraph_reshaping, Delegate* delegate) {
+-    if (moe_kernel_ != nullptr) {
+-      return moe_kernel_->Prepare(context);
+-    }
+-
++#if defined(BS_TFC_TDF_TFLITE_MINIMAL_TRIM)
++    Delegate::BsTfcTdfPthreadLockGuard lock(delegate->workspace_mutex_);
++#else
+     std::lock_guard<std::mutex> lock(delegate->workspace_mutex_);
++#endif
+     tflite::Subgraph* this_subgraph =
+         reinterpret_cast<tflite::Subgraph*>(context->impl_);
+ 
+@@ -1596,11 +1526,11 @@
+ 
+   TfLiteStatus Invoke(TfLiteContext* context, bool enable_subgraph_reshaping,
+                       Delegate* delegate) {
+-    if (moe_kernel_ != nullptr) {
+-      return moe_kernel_->Invoke(context);
+-    }
+-
++#if defined(BS_TFC_TDF_TFLITE_MINIMAL_TRIM)
++    Delegate::BsTfcTdfPthreadLockGuard lock(delegate->workspace_mutex_);
++#else
+     std::lock_guard<std::mutex> lock(delegate->workspace_mutex_);
++#endif
+ 
+     tflite::Subgraph* this_subgraph =
+         reinterpret_cast<tflite::Subgraph*>(context->impl_);
+@@ -3175,6 +3105,7 @@
+     TfLiteContext* logging_context = subgraph == nullptr ? nullptr : context;
+ #endif
+     switch (registration->builtin_code) {
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+       case kTfLiteBuiltinAbs:
+       case kTfLiteBuiltinCeil:
+       case kTfLiteBuiltinCos:
+@@ -3201,19 +3132,25 @@
+         return VisitUnaryNode(subgraph, delegate, logging_context, node_index,
+                               node, (BuiltinOperator)registration->builtin_code,
+                               context->tensors, input_output_tensors);
++#endif
+ 
+       case kTfLiteBuiltinAdd:
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+       case kTfLiteBuiltinDiv:
+       case kTfLiteBuiltinMaximum:
+       case kTfLiteBuiltinMinimum:
++#endif
+       case kTfLiteBuiltinMul:
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+       case kTfLiteBuiltinPrelu:
+       case kTfLiteBuiltinSquaredDifference:
+       case kTfLiteBuiltinSub:
++#endif
+         return VisitBinaryNode(
+             subgraph, delegate, logging_context, node_index, node,
+             (BuiltinOperator)registration->builtin_code, context->tensors,
+             quasi_static_tensors, input_output_tensors);
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+ 
+       case kTfLiteBuiltinAssignVariable:
+         return VisitAssignVariableNode(subgraph, delegate, logging_context,
+@@ -3235,6 +3172,7 @@
+                                     node_index, node, context->tensors,
+                                     batchmatmul_params, input_output_tensors);
+       }
++#endif
+       case kTfLiteBuiltinConcatenation: {
+         const TfLiteConcatenationParams* concat_params =
+             static_cast<const TfLiteConcatenationParams*>(node->builtin_data);
+@@ -3251,6 +3189,7 @@
+                                quasi_static_tensors, input_output_tensors,
+                                fp32_weight_tensors);
+       }
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+       case kTfLiteBuiltinDepthwiseConv2d: {
+         const TfLiteDepthwiseConvParams* dwconv_params =
+             static_cast<const TfLiteDepthwiseConvParams*>(node->builtin_data);
+@@ -3330,13 +3269,16 @@
+                                context->tensors, reducer_params,
+                                input_output_tensors);
+       }
++#endif
+       case kTfLiteBuiltinPad:
+         return VisitPadNode(subgraph, delegate, logging_context, node_index,
+                             node, context->tensors, input_output_tensors);
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+       case kTfLiteBuiltinReadVariable:
+         return VisitReadVariableNode(subgraph, delegate, logging_context,
+                                      node_index, node, context->tensors,
+                                      input_output_tensors);
++#endif
+       case kTfLiteBuiltinReshape: {
+         const TfLiteReshapeParams* reshape_params =
+             static_cast<const TfLiteReshapeParams*>(node->builtin_data);
+@@ -3345,6 +3287,7 @@
+                                 node, context->tensors, reshape_params,
+                                 input_output_tensors);
+       }
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+       case kTfLiteBuiltinResizeBilinear: {
+         const TfLiteResizeBilinearParams* resize_params =
+             static_cast<const TfLiteResizeBilinearParams*>(node->builtin_data);
+@@ -3353,9 +3296,11 @@
+                                        node_index, node, context->tensors,
+                                        resize_params, input_output_tensors);
+       }
++#endif
+       case kTfLiteBuiltinSlice:
+         return VisitSliceNode(subgraph, delegate, logging_context, node_index,
+                               node, context->tensors, input_output_tensors);
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+       case kTfLiteBuiltinSoftmax: {
+         const TfLiteSoftmaxParams* softmax_params =
+             static_cast<const TfLiteSoftmaxParams*>(node->builtin_data);
+@@ -3386,11 +3331,13 @@
+                                      node_index, node, context->tensors, params,
+                                      input_output_tensors);
+       }
++#endif
+       case kTfLiteBuiltinTranspose: {
+         return VisitTransposeNode(subgraph, delegate, logging_context,
+                                   node_index, node, context->tensors,
+                                   input_output_tensors);
+       }
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+       case kTfLiteBuiltinTransposeConv: {
+         const TfLiteTransposeConvParams* deconv_params =
+             static_cast<const TfLiteTransposeConvParams*>(node->builtin_data);
+@@ -3460,6 +3407,7 @@
+         }
+         return kTfLiteError;
+       }
++#endif
+       default:
+ #ifdef XNNPACK_DELEGATE_ENABLE_LOGGING
+         TF_LITE_KERNEL_LOG(context, "unsupported operator type %s in node #%d",
+@@ -4053,10 +4001,14 @@
+         logging_context, output_tensor, 4, node->outputs->data[0],
+         BuiltinOperator_CONV_2D, node_index));
+ 
++#if defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
++    bool dynamically_quantized = false;
++#else
+     bool dynamically_quantized =
+         (!delegate.disable_dynamically_quantized_ops() &&
+          (input_tensor.type == kTfLiteFloat32 &&
+           filter_tensor.type == kTfLiteInt8));
++#endif
+     if (input_tensor.type != output_tensor.type ||
+         ((input_tensor.type != filter_tensor.type) && !dynamically_quantized)) {
+       TF_LITE_MAYBE_KERNEL_LOG(
+@@ -4101,6 +4053,7 @@
+               ? bias_it->second
+               : input_output_tensors.at(bias_tensor_id);
+ 
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+       if (dynamically_quantized) {
+         TfLiteAffineQuantization* filter_params =
+             reinterpret_cast<TfLiteAffineQuantization*>(
+@@ -4178,6 +4131,9 @@
+           return kTfLiteError;
+         }
+       } else {
++#else
++      {
++#endif
+         const xnn_status status = xnn_define_convolution_2d(
+             subgraph,
+             /*input_padding_top=*/0,
+@@ -4420,7 +4376,9 @@
+     switch (op_type) {
+       case BuiltinOperator_ADD:
+       case BuiltinOperator_MUL:
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+       case BuiltinOperator_SUB:
++#endif
+         TF_LITE_ENSURE_STATUS(CheckTensorFloatOrQUInt8Type(
+             delegate, logging_context, input1_tensor, input1_id, node_index));
+         TF_LITE_ENSURE_STATUS(CheckTensorFloatOrQUInt8Type(
+@@ -4435,6 +4393,7 @@
+           return kTfLiteError;
+         }
+         break;
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+       case BuiltinOperator_DIV:
+       case BuiltinOperator_MAXIMUM:
+       case BuiltinOperator_MINIMUM:
+@@ -4447,6 +4406,7 @@
+         TF_LITE_ENSURE_STATUS(CheckTensorFloatType(
+             logging_context, output_tensor, output_id, node_index));
+         break;
++#endif
+       default:
+         TF_LITE_KERNEL_LOG(
+             logging_context,
+@@ -4477,6 +4437,7 @@
+         }
+         break;
+       }
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+       case BuiltinOperator_DIV: {
+         const TfLiteDivParams* div_params =
+             static_cast<const TfLiteDivParams*>(node->builtin_data);
+@@ -4487,6 +4448,7 @@
+         }
+         break;
+       }
++#endif
+       case BuiltinOperator_MUL: {
+         const float scale_min = 1.0f / 65536.0f;
+         const float scale_max = 256.0f;
+@@ -4502,6 +4464,7 @@
+         }
+         break;
+       }
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+       case BuiltinOperator_PRELU:
+         if (quasi_static_tensors.count(input2_id) == 0) {
+           TF_LITE_ENSURE_STATUS(CheckTensorStaticAllocation(
+@@ -4526,6 +4489,7 @@
+         }
+         break;
+       }
++#endif
+       default:
+         break;
+     }
+@@ -4542,6 +4506,7 @@
+         case BuiltinOperator_ADD:
+           binary_op_type = xnn_binary_add;
+           break;
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+         case BuiltinOperator_DIV:
+           binary_op_type = xnn_binary_divide;
+           break;
+@@ -4551,9 +4516,11 @@
+         case BuiltinOperator_MINIMUM:
+           binary_op_type = xnn_binary_minimum;
+           break;
++#endif
+         case BuiltinOperator_MUL:
+           binary_op_type = xnn_binary_multiply;
+           break;
++#if !defined(BS_TFC_TDF_XNNPACK_OPS_ONLY)
+         case BuiltinOperator_PRELU:
+           binary_op_type = xnn_binary_prelu;
+           break;
+@@ -4563,6 +4530,7 @@
+         case BuiltinOperator_SUB:
+           binary_op_type = xnn_binary_subtract;
+           break;
++#endif
+         default:
+           TF_LITE_KERNEL_LOG(
+               logging_context,
+@@ -7174,14 +7142,6 @@
+     }
+   }
+ 
+-  Subgraph(Delegate& delegate,
+-           std::unique_ptr<MoeExpertsDelegateKernel> moe_kernel)
+-      : runtime_(nullptr, &xnn_delete_runtime),
+-        moe_kernel_(std::move(moe_kernel)) {
+-    enable_subgraph_reshaping_ = delegate.enable_subgraph_reshaping();
+-    delegate_ = &delegate;
+-  }
+-
+   // Keep track of expanded scales for shared tensors to manage their lifetime.
+   // Must be declared before runtime_ so it outlives runtime_ during
+   // destruction.
+@@ -7190,10 +7150,7 @@
+   // management.
+   std::unique_ptr<xnn_runtime, decltype(&xnn_delete_runtime)> runtime_{
+       nullptr, &xnn_delete_runtime};
+-  // Optional single-custom-op MoE executor. This is used only in the opt-in
+-  // prototype path for moe, where dynamic routing cannot be
+-  // expressed as a pure XNNPACK subgraph today.
+-  std::unique_ptr<MoeExpertsDelegateKernel> moe_kernel_;
++
+   // Mapping from TFLite Tensor IDs for input/output tensors in the delegated
+   // subgraph to their data locations.
+   std::unordered_map<int, void*> externals_;
+@@ -7298,15 +7255,7 @@
+       continue;  // Soft error (skip this node).
+     }
+ 
+-    if (moe_nodes_to_delegate != nullptr && registration != nullptr &&
+-        node != nullptr &&
+-        MoeExpertsDelegateKernel::IsMoeExpertsNode(registration, node)) {
+-      if (MoeExpertsDelegateKernel::IsSupported(context, node, registration,
+-                                                node_index) == kTfLiteOk) {
+-        moe_nodes_to_delegate->data[moe_nodes_to_delegate->size++] = node_index;
+-      }
+-      continue;
+-    }
++
+ 
+     // Prepare to unpack FP16/INT8 tensors.
+     if (registration->builtin_code == kTfLiteBuiltinDequantize &&
+@@ -7598,57 +7547,8 @@
+         break;
+       }
+       case kTfLiteBuiltinDensify: {
+-        // Such a condition has been checked when preparing to unpack
+-        // FP16/INT8 tensors.
+-        TFLITE_DCHECK(input_tensor.sparsity != nullptr);
+-        const int dims_count = NumDimensions(&output_tensor);
+-        std::vector<int> vector_shape(dims_count);
+-        for (int i = 0; i < dims_count; i++) {
+-          vector_shape[i] = SizeOfDimension(&output_tensor, i);
+-        }
+-
+-        switch (input_tensor.type) {
+-          case kTfLiteFloat32: {
+-            const size_t dense_size = context->tensors[t].bytes / sizeof(float);
+-            float* unpacked_fp32_data = reinterpret_cast<float*>(unpacked_data);
+-            tflite::internal::sparsity::FormatConverter<float> converter(
+-                vector_shape, *input_tensor.sparsity);
+-            converter.SparseToDense(
+-                static_cast<const float*>(input_tensor.data.data), dense_size,
+-                unpacked_fp32_data, context);
+-            break;
+-          }
+-          case kTfLiteFloat16: {
+-            const size_t dense_size =
+-                context->tensors[t].bytes / sizeof(Eigen::half);
+-            Eigen::half* unpacked_fp16_data =
+-                reinterpret_cast<Eigen::half*>(unpacked_data);
+-            tflite::internal::sparsity::FormatConverter<Eigen::half> converter(
+-                vector_shape, *input_tensor.sparsity);
+-            converter.SparseToDense(
+-                static_cast<const Eigen::half*>(input_tensor.data.data),
+-                dense_size, unpacked_fp16_data, context);
+-            break;
+-          }
+-          case kTfLiteInt8: {
+-            const size_t dense_size =
+-                context->tensors[t].bytes / sizeof(int8_t);
+-            int8_t* unpacked_int8_data =
+-                reinterpret_cast<int8_t*>(unpacked_data);
+-            tflite::internal::sparsity::FormatConverter<int8_t> converter(
+-                vector_shape, *input_tensor.sparsity);
+-            converter.SparseToDense(
+-                static_cast<const int8_t*>(input_tensor.data.data), dense_size,
+-                unpacked_int8_data, context);
+-            break;
+-          }
+-          default: {
+-            // This should not happen as we only allow FP16/INT8 input_tensor
+-            // when preparing the unpacking.
+-            TFLITE_DCHECK(false);
+-          }
+-        }
+-        break;
++        TF_LITE_KERNEL_LOG(context, "Sparse Densify disabled in minimal bs-tfc-tdf build.");
++        return cleanup_and_return_null();
+       }
+       default:
+         TF_LITE_KERNEL_LOG(context, "unexpected op registration %d at node %d",
+@@ -7681,7 +7581,6 @@
+         static_unpacked_input_it != static_unpacked_data.end()
+             ? static_unpacked_input_it->second.data()
+             : static_cast<const char*>(input_tensor.data.data);
+-    weight_cache_provider_->RemapDataBuffer(packed_data, unpacked_data);
+   }
+ 
+   // Add nodes that unpack static data consumed by delegated nodes.
+@@ -7859,11 +7758,11 @@
+ }
+ 
+ bool TfLiteXNNPackDelegateCanUseInMemoryWeightCacheProvider() {
+-  return tflite::xnnpack::InMemoryFileDescriptorAvailable();
++  return false;
+ }
+ 
+ const char* TfLiteXNNPackDelegateInMemoryFilePath() {
+-  return tflite::xnnpack::kInMemoryCachePath;
++  return "";
+ }
+ 
+ TfLiteXNNPackDelegateOptions TfLiteXNNPackDelegateOptionsDefault() {
+--- a/tflite/kernels/cpu_backend_context.cc
++++ b/tflite/kernels/cpu_backend_context.cc
+@@ -1,18 +1,5 @@
+ /* Copyright 2019 The TensorFlow Authors. All Rights Reserved.
+-
+-Licensed under the Apache License, Version 2.0 (the "License");
+-you may not use this file except in compliance with the License.
+-You may obtain a copy of the License at
+-
+-    http://www.apache.org/licenses/LICENSE-2.0
+-
+-Unless required by applicable law or agreed to in writing, software
+-distributed under the License is distributed on an "AS IS" BASIS,
+-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-See the License for the specific language governing permissions and
+-limitations under the License.
+-==============================================================================*/
+-
++ * Minimalized for offline bs-tfc-tdf build: no ruy/gemmlowp. */
+ #include "tflite/kernels/cpu_backend_context.h"
+ 
+ #include <memory>
+@@ -20,87 +7,15 @@
+ #ifdef TFLITE_KERNEL_USE_XNNPACK
+ #include "pthreadpool.h"  // from @pthreadpool
+ #endif
+-
+-#ifdef TFLITE_HAVE_CPUINFO
+-#include "include/cpuinfo.h"
+-#endif
+-
+-#include "public/gemmlowp.h"
+-#include "ruy/context.h"  // from @ruy
+-#include "ruy/path.h"  // from @ruy
+ #include "tflite/core/c/common.h"
+-#include "tflite/core/macros.h"
+ #include "tflite/external_cpu_backend_context.h"
+-#include "tflite/kernels/internal/compatibility.h"
+ #include "tflite/kernels/op_macros.h"
+ 
+ namespace {
+ const int kDefaultNumThreadpoolThreads = 1;
+-
+ }  // namespace
+ 
+ namespace tflite {
+-
+-// Use weak symbols if possible to dispatch to deprecated paths.
+-#if TFLITE_HAS_ATTRIBUTE_WEAK && !defined(__APPLE__)
+-extern TFLITE_ATTRIBUTE_WEAK bool UseGemmlowpOnX86();
+-#endif  // defined(TFLITE_HAS_ATTRIBUTE_WEAK) && !(__APPLE__)
+-
+-#if defined(TFLITE_HAVE_CPUINFO)
+-CpuBackendContext::CpuInfo::~CpuInfo() {
+-  if (init_status_ == InitStatus::kInitialized) {
+-    cpuinfo_deinitialize();
+-  }
+-}
+-
+-bool CpuBackendContext::CpuInfo::EnsureInitialized() {
+-  if (init_status_ == InitStatus::kNotYetAttempted) {
+-    init_status_ = Initialize();
+-  }
+-  return init_status_ == InitStatus::kInitialized;
+-}
+-
+-CpuBackendContext::CpuInfo::InitStatus
+-CpuBackendContext::CpuInfo::Initialize() {
+-  TFLITE_DCHECK_EQ(init_status_, InitStatus::kNotYetAttempted);
+-  if (!cpuinfo_initialize()) {
+-    return InitStatus::kFailed;
+-  }
+-  return InitStatus::kInitialized;
+-}
+-
+-bool CpuBackendContext::CpuInfo::Avx2Fma() {
+-  return EnsureInitialized() && cpuinfo_has_x86_avx2() &&
+-         cpuinfo_has_x86_fma3();
+-}
+-
+-bool CpuBackendContext::CpuInfo::Avx() {
+-  return EnsureInitialized() && cpuinfo_has_x86_avx();
+-}
+-
+-bool CpuBackendContext::CpuInfo::Avx512() {
+-  return EnsureInitialized() && cpuinfo_has_x86_avx512f() &&
+-         cpuinfo_has_x86_avx512dq() && cpuinfo_has_x86_avx512cd() &&
+-         cpuinfo_has_x86_avx512bw() && cpuinfo_has_x86_avx512vl();
+-}
+-#else
+-
+-CpuBackendContext::CpuInfo::~CpuInfo() {}
+-
+-bool CpuBackendContext::CpuInfo::EnsureInitialized() {
+-  if (init_status_ == InitStatus::kNotYetAttempted) {
+-    init_status_ = InitStatus::kInitialized;
+-  }
+-  TFLITE_DCHECK_EQ(init_status_, InitStatus::kInitialized);
+-  return true;
+-}
+-
+-bool CpuBackendContext::CpuInfo::Avx2Fma() { return false; }
+-
+-bool CpuBackendContext::CpuInfo::Avx() { return false; }
+-
+-bool CpuBackendContext::CpuInfo::Avx512() { return false; }
+-#endif  // TFLITE_HAVE_CPUINFO
+ 
+ CpuBackendContext* CpuBackendContext::GetFromContext(TfLiteContext* context) {
+   auto* external_context = static_cast<ExternalCpuBackendContext*>(
+@@ -115,8 +30,6 @@
+   auto* cpu_backend_context = static_cast<CpuBackendContext*>(
+       external_context->internal_backend_context());
+   if (cpu_backend_context == nullptr) {
+-    // We do the lazy initialization here for the TfLiteInternalBackendContext
+-    // that's wrapped inside ExternalCpuBackendContext.
+     cpu_backend_context = new CpuBackendContext();
+     cpu_backend_context->SetMaxNumThreads(context->recommended_num_threads);
+     external_context->set_internal_backend_context(
+@@ -126,17 +39,9 @@
+   return cpu_backend_context;
+ }
+ 
+-CpuBackendContext::CpuBackendContext()
+-    : TfLiteInternalBackendContext(),
+-      ruy_context_(new ruy::Context),
+-      gemmlowp_context_(new gemmlowp::GemmContext) {
++CpuBackendContext::CpuBackendContext() : TfLiteInternalBackendContext() {
+   SetMaxNumThreads(kDefaultNumThreadpoolThreads);
+-// TODO(b/148289189) Remove when clients have transitioned to runtime flag.
+-#ifdef TFLITE_WITH_RUY_GEMV
+-  SetUseCaching(true);
+-#else
+   SetUseCaching(false);
+-#endif
+ }
+ 
+ CpuBackendContext::~CpuBackendContext() {}
+@@ -145,8 +50,6 @@
+   const int target_num_threads =
+       max_num_threads > -1 ? max_num_threads : kDefaultNumThreadpoolThreads;
+   max_num_threads_ = target_num_threads;
+-  ruy_context_->set_max_num_threads(target_num_threads);
+-  gemmlowp_context_->set_max_num_threads(target_num_threads);
+ }
+ 
+ void CpuBackendContext::SetUseCaching(bool flag) { use_caching_ = flag; }
+@@ -161,24 +64,4 @@
+ }
+ #endif
+ 
+-bool CpuBackendContext::PreferGemmlowpOnX86() {
+-  bool use_gemmlowp_on_x86 = false;
+-#if defined(TFLITE_X86_PLATFORM) && TFLITE_HAS_ATTRIBUTE_WEAK && \
+-    !defined(__APPLE__)
+-  if (::tflite::UseGemmlowpOnX86 != nullptr) {
+-    use_gemmlowp_on_x86 = ::tflite::UseGemmlowpOnX86();
+-  }
+-#endif  // TFLITE_X86_PLATFORM && TFLITE_HAS_ATTRIBUTE_WEAK && !(__APPLE__)
+-  return use_gemmlowp_on_x86 || !RuyHasAvxOrAbove();
+-}
+-
+-bool CpuBackendContext::RuyHasAvxOrAbove() {
+-  // TODO(b/183178387): Use a proper query to detect AVX/optimized paths.
+-#if RUY_PLATFORM_X86_ENHANCEMENTS
+-  return cpuinfo_.Avx() || cpuinfo_.Avx2Fma() || cpuinfo_.Avx512();
+-#else
+-  return false;
+-#endif
+-}
+-
+ }  // namespace tflite
+--- a/tflite/kernels/cpu_backend_context.h
++++ b/tflite/kernels/cpu_backend_context.h
+@@ -1,33 +1,13 @@
+ /* Copyright 2019 The TensorFlow Authors. All Rights Reserved.
+-
+-Licensed under the Apache License, Version 2.0 (the "License");
+-you may not use this file except in compliance with the License.
+-You may obtain a copy of the License at
+-
+-    http://www.apache.org/licenses/LICENSE-2.0
+-
+-Unless required by applicable law or agreed to in writing, software
+-distributed under the License is distributed on an "AS IS" BASIS,
+-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-See the License for the specific language governing permissions and
+-limitations under the License.
+-==============================================================================*/
+-
++ * Minimalized for offline bs-tfc-tdf build: no ruy/gemmlowp. */
+ #ifndef TENSORFLOW_LITE_KERNELS_CPU_BACKEND_CONTEXT_H_
+ #define TENSORFLOW_LITE_KERNELS_CPU_BACKEND_CONTEXT_H_
+ 
+-#if (defined(__i386) || defined(_M_IX86) || defined(__x86_64__) || \
+-     defined(_M_X64))
+-#define TFLITE_X86_PLATFORM
+-#endif
+-
+ #include <memory>
+ 
+-#include "public/gemmlowp.h"
+ #ifdef TFLITE_KERNEL_USE_XNNPACK
+ #include "pthreadpool.h"  // from @pthreadpool
+ #endif
+-#include "ruy/context.h"  // from @ruy
+ #include "tflite/core/c/common.h"
+ #include "tflite/external_cpu_backend_context.h"
+ 
+@@ -40,14 +20,6 @@
+   CpuBackendContext();
+   ~CpuBackendContext() override;
+ 
+-  ruy::Context* ruy_context() const { return ruy_context_.get(); }
+-
+-  gemmlowp::GemmContext* gemmlowp_context() const {
+-    return gemmlowp_context_.get();
+-  }
+-
+-  // Sets the maximum-number-of-threads-to-use parameter, only as a means of
+-  // passing around this information.
+   void SetMaxNumThreads(int max_num_threads) override;
+ 
+   int max_num_threads() const { return max_num_threads_; }
+@@ -60,76 +32,25 @@
+   pthreadpool_t get_xnnpack_threadpool();
+ #endif
+ 
+-  void ClearCaches() override { ruy_context_->ClearPrepackedCache(); }
+-
+-  // Gemmlowp on x86 is a deprecated path but some clients may still use
+-  // this path based on link time dependencies.
+-  bool PreferGemmlowpOnX86();
++  void ClearCaches() override {}
+ 
+  private:
+-  bool RuyHasAvxOrAbove();
++#ifdef TFLITE_KERNEL_USE_XNNPACK
++  struct PthreadpoolDeleter {
++    void operator()(pthreadpool* p) {
++      if (p) {
++        pthreadpool_destroy(p);
++      }
++    }
++  };
++  std::unique_ptr<pthreadpool, PthreadpoolDeleter> xnnpack_threadpool_;
++#endif
+ 
+-  // Copy the wrapper class for cpuinfo from Ruy.
+-  class CpuInfo final {
+-   public:
+-    CpuInfo() {}
+-    ~CpuInfo();
+-
+-    // X86 features
+-    bool Avx();
+-    bool Avx2Fma();
+-    bool Avx512();
+-
+-   private:
+-    enum class InitStatus {
+-      kNotYetAttempted,
+-      kInitialized,
+-      kFailed,
+-    };
+-
+-    InitStatus init_status_ = InitStatus::kNotYetAttempted;
+-
+-    bool EnsureInitialized();
+-    InitStatus Initialize();
+-    CpuInfo(const CpuInfo&) = delete;
+-    CpuInfo& operator=(const CpuInfo&) = delete;
+-  };
+-
+-  // To enable a smooth transition from the current direct usage
+-  // of the underlying gemmlowp context to going through abstractions
+-  // (see :cpu_backend_gemm), for now a CpuBackendContext always
+-  // stores both a gemmlowp context and a ruy context.
+-  // TODO(b/131416458): Once call sites all go through abstractions,
+-  // elide what can be elided based on TFLITE_WITH_RUY.
+-  const std::unique_ptr<ruy::Context> ruy_context_;
+-  const std::unique_ptr<gemmlowp::GemmContext> gemmlowp_context_;
+-  CpuInfo cpuinfo_;
+-
+-  // The maximum of threads used for parallelizing TfLite ops. However,
+-  // cpu_backend_threadpool::Execute creates as many threads as it's
+-  // asked to, regardless of this. Typically a call site would query
+-  // cpu_backend_context->max_num_threads() and used that to determine
+-  // the number of tasks to create and to give to
+-  // cpu_backend_threadpool::Execute.
+-  //
+-  // This value also gets propagated to back-ends, where it plays the same
+-  // information-only role.
+   int max_num_threads_;
+-  // For matrix muliplications with constants parameters (i.e. weights), we can
+-  // sometimes provide speedups by caching the "prepacked" data, for some
+-  // additional memory cost. This flag permits the user to route all
+-  // CpuBackendGem operations to a library that permits such an optimization
+-  // (currently the Ruy library only).
+   bool use_caching_;
+ 
+-#ifdef TFLITE_KERNEL_USE_XNNPACK
+-  // A smart pointer for the xnnpack threadpool. Is created by a call from the
+-  // interpreter, and then consumed by xnnpack, possibly via a TFLite kernel.
+-  std::unique_ptr<pthreadpool, decltype(&pthreadpool_destroy)>
+-      xnnpack_threadpool_{nullptr, &pthreadpool_destroy};
+-#endif
+-
+   CpuBackendContext(const CpuBackendContext&) = delete;
++  CpuBackendContext& operator=(const CpuBackendContext&) = delete;
+ };
+ 
+ }  // namespace tflite

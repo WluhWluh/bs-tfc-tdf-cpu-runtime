@@ -1,0 +1,28 @@
+--- a/src/pthreads.c
++++ b/src/pthreads.c
+@@ -276,8 +276,10 @@ static int32_t wait_on_num_active_threads(pthreadpool_t threadpool,
+ }
+ 
+ static void wait_on_work_is_done(pthreadpool_t threadpool) {
+-  int32_t work_is_done =
+-      pthreadpool_exchange_acquire_uint32_t(&threadpool->work_is_done, 0);
++  uint32_t work_is_done =
++      pthreadpool_load_relaxed_uint32_t(&threadpool->work_is_done)
++          ? pthreadpool_exchange_acquire_uint32_t(&threadpool->work_is_done, 0)
++          : 0;
+ 
+ #if !PTHREADPOOL_USE_FUTEX
+   if (!work_is_done) {
+@@ -300,8 +302,10 @@ static void wait_on_work_is_done(pthreadpool_t threadpool) {
+ #endif  // PTHREADPOOL_USE_FUTEX
+       }
+ 
+-      work_is_done =
+-          pthreadpool_exchange_acquire_uint32_t(&threadpool->work_is_done, 0);
++      if (pthreadpool_load_relaxed_uint32_t(&threadpool->work_is_done)) {
++        work_is_done =
++            pthreadpool_exchange_acquire_uint32_t(&threadpool->work_is_done, 0);
++      }
+     }
+ 
+ #if !PTHREADPOOL_USE_FUTEX
